@@ -4,8 +4,10 @@ Non-destructive web front-end & Zoho Mail OAuth2 dispatcher on top of the
 existing Collection Efficiency & NPA Reconciliation pipeline.
 """
 
+import base64
 import csv
 import datetime
+import html
 import io
 import json
 import re
@@ -74,6 +76,19 @@ def detect_logo_file() -> Optional[Path]:
         if matches:
             return matches[0]
     return None
+
+
+def get_logo_data_uri(logo_path: Optional[Path]) -> Optional[str]:
+    """Encode logo image as a base64 data URI for inline HTML flex header rendering."""
+    if not logo_path or not logo_path.exists():
+        return None
+    ext = logo_path.suffix.lower().lstrip(".")
+    mime = "jpeg" if ext in ("jpg", "jpeg") else ext
+    try:
+        encoded = base64.b64encode(logo_path.read_bytes()).decode("ascii")
+        return f"data:image/{mime};base64,{encoded}"
+    except Exception:
+        return None
 
 
 def append_streamlit_log(run_date_str: str, message: str) -> None:
@@ -413,55 +428,82 @@ def apply_enterprise_css() -> None:
         """
         <style>
         .block-container {
-            padding-top: 1.4rem;
-            padding-bottom: 2.2rem;
+            padding-top: 3.2rem !important;
+            padding-bottom: 1.5rem !important;
             max-width: 1400px;
         }
+        .ce-topbar {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 16px;
+            padding: 10px 0 14px 0;
+            border-bottom: 1px solid rgba(128,128,128,0.25);
+            margin-bottom: 18px;
+        }
+        .ce-topbar-left {
+            display: flex;
+            align-items: center;
+            gap: 14px;
+            min-width: 0;
+        }
+        .ce-topbar-logo {
+            height: 44px;
+            width: auto;
+            object-fit: contain;
+            background: #ffffff;
+            padding: 4px 8px;
+            border-radius: 6px;
+            flex-shrink: 0;
+        }
         .ce-header-title {
-            font-size: 1.75rem;
+            font-size: 1.45rem;
             font-weight: 700;
-            color: #1F4E78;
+            line-height: 1.25;
             margin: 0;
-            line-height: 1.2;
+            color: var(--text-color);
         }
         .ce-header-subtitle {
-            font-size: 0.95rem;
-            color: #4A5568;
-            margin: 0.2rem 0 0 0;
+            font-size: 0.85rem;
+            opacity: 0.78;
+            margin: 2px 0 0 0;
+            color: var(--text-color);
         }
         .ce-session-badge {
-            background-color: #EEF4FA;
-            border: 1px solid #C5D6E8;
-            border-radius: 6px;
-            padding: 0.45rem 0.85rem;
-            font-size: 0.86rem;
-            color: #1F4E78;
+            background: var(--secondary-background-color);
+            color: var(--text-color);
+            border: 1px solid rgba(128,128,128,0.3);
+            padding: 6px 14px;
+            border-radius: 999px;
+            font-size: 0.82rem;
             font-weight: 600;
-            text-align: right;
-            display: inline-block;
+            white-space: nowrap;
+            flex-shrink: 0;
         }
         .ce-flow-badge {
-            background-color: #F4F7FB;
-            border-left: 4px solid #1F4E78;
-            border-radius: 4px;
-            padding: 0.65rem 0.9rem;
-            font-size: 0.93rem;
-            color: #1A202C;
-            margin: 0.35rem 0 0.65rem 0;
+            background: var(--secondary-background-color);
+            color: var(--text-color);
+            border: 1px solid rgba(128,128,128,0.3);
+            border-radius: 8px;
+            padding: 9px 12px;
+            font-size: 0.84rem;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
         }
         .ce-card-heading {
-            font-size: 1.12rem;
+            font-size: 1.10rem;
             font-weight: 700;
-            color: #1F4E78;
+            color: var(--text-color);
             margin-bottom: 0.1rem;
         }
         .ce-attachment-pill {
-            background-color: #EDF7ED;
-            border: 1px solid #B7DFB9;
+            background: var(--secondary-background-color);
+            border: 1px solid rgba(46,125,50,0.45);
             border-radius: 6px;
             padding: 0.5rem 0.8rem;
             font-size: 0.88rem;
-            color: #1E4620;
+            color: var(--text-color);
             font-weight: 600;
             margin-bottom: 0.65rem;
         }
@@ -508,25 +550,25 @@ def main() -> None:
     # -----------------------------------------------------------------------
     # TOP HEADER BAR
     # -----------------------------------------------------------------------
-    h_logo_col, h_title_col, h_session_col = st.columns([0.9, 5.1, 2.5], vertical_alignment="center")
-    with h_logo_col:
-        if logo_path and logo_path.exists():
-            st.image(str(logo_path), width=110)
-    with h_title_col:
-        st.markdown(
-            '<div class="ce-header-title">Daily Collection Efficiency &amp; NPA Reconciliation</div>'
-            '<div class="ce-header-subtitle">MIS &amp; Portfolio Analytics</div>',
-            unsafe_allow_html=True,
-        )
-    with h_session_col:
-        st.markdown(
-            f'<div style="text-align:right;">'
-            f'<span class="ce-session-badge">Active Session: {active_sender}</span>'
-            f'</div>',
-            unsafe_allow_html=True,
-        )
-
-    st.divider()
+    logo_uri = get_logo_data_uri(logo_path)
+    logo_html = (
+        f'<img class="ce-topbar-logo" src="{logo_uri}" alt="Company Logo" />'
+        if logo_uri
+        else ""
+    )
+    st.markdown(
+        f'<div class="ce-topbar">'
+        f'  <div class="ce-topbar-left">'
+        f'    {logo_html}'
+        f'    <div>'
+        f'      <div class="ce-header-title">Daily Collection Efficiency &amp; NPA Reconciliation</div>'
+        f'      <div class="ce-header-subtitle">MIS &amp; Portfolio Analytics</div>'
+        f'    </div>'
+        f'  </div>'
+        f'  <div class="ce-session-badge">&#9679; Active Session: {html.escape(active_sender)}</div>'
+        f'</div>',
+        unsafe_allow_html=True,
+    )
 
     # -----------------------------------------------------------------------
     # SECTION 1: SIDE-BY-SIDE UPLOAD CARDS
@@ -542,7 +584,7 @@ def main() -> None:
             st.markdown('<div class="ce-card-heading">Baseline Collection Efficiency Report</div>', unsafe_allow_html=True)
             st.caption("Note for Finance Team: Upload the previous saved Collection Efficiency report (.xlsx) here.")
 
-            u_col, d_col = st.columns([1.45, 1.0], gap="medium")
+            u_col, d_col = st.columns([1.6, 1.0], gap="medium", vertical_alignment="top")
             with u_col:
                 baseline_file = st.file_uploader(
                     "Upload Previous CE Report (.xlsx)",
@@ -584,7 +626,7 @@ def main() -> None:
             st.markdown('<div class="ce-card-heading">Daily Collection Receipt Extract</div>', unsafe_allow_html=True)
             st.caption("Note for Finance Team: Upload today's daily collection receipt file (.xlsx, .xls, or .csv) here.")
 
-            u_col2, d_col2 = st.columns([1.45, 1.0], gap="medium")
+            u_col2, d_col2 = st.columns([1.6, 1.0], gap="medium", vertical_alignment="top")
             with u_col2:
                 receipt_file = st.file_uploader(
                     "Upload Daily Receipts (.xlsx, .xls, .csv)",
@@ -623,46 +665,52 @@ def main() -> None:
     with st.container(border=True):
         st.markdown('<div class="ce-card-heading">Report Generation &amp; Target Date</div>', unsafe_allow_html=True)
 
-        t_col1, t_col2, t_col3 = st.columns([1.2, 2.2, 1.4], vertical_alignment="bottom", gap="medium")
-        with t_col1:
+        c_date, c_flow, c_chk, c_btn = st.columns(
+            [1.15, 2.35, 1.35, 1.25],
+            gap="medium",
+            vertical_alignment="bottom",
+        )
+        with c_date:
             target_date = st.date_input(
                 "Target Report Date",
                 format="DD-MM-YYYY",
                 key="target_date_input",
             )
-        with t_col2:
-            b_str = baseline_date.strftime("%d-%m-%Y")
-            r_str = receipt_date.strftime("%d-%m-%Y")
-            t_str = target_date.strftime("%d-%m-%Y")
+
+        b_str = baseline_date.strftime("%d-%m-%Y")
+        r_str = receipt_date.strftime("%d-%m-%Y")
+        t_str = target_date.strftime("%d-%m-%Y")
+        date_guard_invalid = baseline_date >= target_date
+        can_run = baseline_valid and receipt_valid and not date_guard_invalid
+
+        with c_flow:
+            flow_text = f"Flow: CE ({b_str}) + Receipts ({r_str}) \u2192 Collection_Efficiency_{t_str}.xlsx"
             st.markdown(
-                f'<div class="ce-flow-badge">'
-                f'<strong>Flow:</strong> CE Baseline (<code>{b_str}</code>) + '
-                f'Receipts (<code>{r_str}</code>) &rarr; '
-                f'<code>Collection_Efficiency_{t_str}.xlsx</code>'
+                f'<div class="ce-flow-badge" title="{html.escape(flow_text)}">'
+                f'{html.escape(flow_text)}'
                 f'</div>',
                 unsafe_allow_html=True,
             )
-        with t_col3:
+        with c_chk:
             archive_copy = st.checkbox(
-                r"Also archive a copy to D:\Collection_Efficiency_Data\02_Daily_Outputs",
+                "Archive copy to 02_Daily_Outputs",
                 value=True,
+                help=r"Saves a backup copy to D:\Collection_Efficiency_Data\02_Daily_Outputs",
                 key="archive_checkbox",
             )
+        with c_btn:
+            run_clicked = st.button(
+                "Run & Generate CE Output",
+                type="primary",
+                disabled=not can_run,
+                use_container_width=True,
+            )
 
-        date_guard_invalid = baseline_date >= target_date
         if date_guard_invalid:
             st.warning(
                 f"Target Report Date ({t_str}) must be strictly after Baseline Report Date ({b_str}) "
                 "to prevent double-deducting receipts."
             )
-
-        can_run = baseline_valid and receipt_valid and not date_guard_invalid
-        run_clicked = st.button(
-            "Run & Generate CE Output",
-            type="primary",
-            disabled=not can_run,
-            use_container_width=False,
-        )
 
         if run_clicked and baseline_bytes is not None and receipt_bytes is not None:
             with st.spinner("Running reconciliation, live formulas & strict audit checks..."):
