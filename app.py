@@ -1,0 +1,833 @@
+"""
+app.py — Corporate Enterprise Streamlit Web UI
+Non-destructive web front-end & Zoho Mail OAuth2 dispatcher on top of the
+existing Collection Efficiency & NPA Reconciliation pipeline.
+"""
+
+import csv
+import datetime
+import io
+import json
+import re
+import shutil
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any, Dict, Optional, Tuple
+
+import openpyxl
+import streamlit as st
+from PIL import Image
+
+BASE_DIR = Path(__file__).resolve().parent
+if str(BASE_DIR) not in sys.path:
+    sys.path.insert(0, str(BASE_DIR))
+
+from email_drafter import build_email_draft, format_inr
+from excel_writer import write_collection_workbook
+from loader import load_baseline_workbook, load_receipts
+from reconciler import reconcile_daily
+from zoho_mailer import ZohoMailClient, ZohoMailError, load_zoho_env, parse_recipients
+
+CONFIG_PATH = BASE_DIR / "config.json"
+ASSETS_DIR = BASE_DIR / "assets"
+ARCHIVE_OUTPUTS_DIR = Path(r"D:\Collection_Efficiency_Data\02_Daily_Outputs")
+LOGS_DIR = Path(r"D:\Collection_Efficiency_Data\03_Logs")
+
+
+# ---------------------------------------------------------------------------
+# HELPERS: CONFIG, LOGO, LOGGING, FILENAME DATE PARSING & VALIDATION
+# ---------------------------------------------------------------------------
+
+def load_app_config() -> Dict[str, Any]:
+    if CONFIG_PATH.exists():
+        with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+            return json.load(f)
+    return {
+        "company_name": "AHAM Housing Finance",
+        "email_signoff": "Operations",
+        "receipt_columns": {
+            "loan_id": "Account",
+            "paid_amount": "Amount",
+            "receipt_date": "Receipt Date",
+        },
+        "cleared_sheet_mode": "daily",
+        "monthly_overrides": {
+            "total_aum_cr": None,
+            "total_cust_count": None,
+            "current_month_demand_npa": None,
+            "current_month_demand_std": None,
+            "add_unmatched_to_current_month_coll": False,
+        },
+    }
+
+
+def detect_logo_file() -> Optional[Path]:
+    """Auto-detect company_logo.png or first image inside assets/."""
+    if not ASSETS_DIR.exists():
+        return None
+    preferred = ASSETS_DIR / "company_logo.png"
+    if preferred.exists():
+        return preferred
+    for ext in ("*.png", "*.jpg", "*.jpeg", "*.webp"):
+        matches = sorted(ASSETS_DIR.glob(ext))
+        if matches:
+            return matches[0]
+    return None
+
+
+def append_streamlit_log(run_date_str: str, message: str) -> None:
+    """Append timestamped audit/mail log entry to D:\\Collection_Efficiency_Data\\03_Logs."""
+    try:
+        LOGS_DIR.mkdir(parents=True, exist_ok=True)
+        log_path = LOGS_DIR / f"run_{run_date_str}.log"
+        ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        with open(log_path, "a", encoding="utf-8") as f:
+            f.write(f"[{ts}] [WEB_UI] {message}\n")
+    except Exception:
+        pass
+
+
+def export_unmatched_csv(run_date_str: str, unmatched_receipts: list) -> Optional[Path]:
+    """Save Unmatched_Receipts_DD-MM-YYYY.csv to D:\\Collection_Efficiency_Data\\03_Logs."""
+    try:
+        LOGS_DIR.mkdir(parents=True, exist_ok=True)
+        out_csv = LOGS_DIR / f"Unmatched_Receipts_{run_date_str}.csv"
+        with open(out_csv, "w", newline="", encoding="utf-8") as f:
+            writer = csv.writer(f)
+            writer.writerow(["Loan ID", "Paid Amount", "Receipt Date", "Status"])
+            for r in unmatched_receipts:
+                dt_val = r.get("receipt_date")
+                dt_str = (
+                    dt_val.strftime("%d-%m-%Y")
+                    if isinstance(dt_val, (datetime.datetime, datetime.date))
+                    else str(dt_val)
+                )
+                writer.writerow(
+                    [r.get("loan_id", ""), f"{float(r.get('paid_amount', 0.0)):.2f}", dt_str, "Unmatched (Not in Pending Dues)"]
+                )
+        return out_csv
+    except Exception:
+        return None
+
+
+def extract_date_from_filename(filename: str) -> Optional[datetime.date]:
+    """
+    Extract date from filename supporting DD-MM-YYYY, YYYY-MM-DD,
+    DD_MM_YYYY, and DDMMYYYY patterns.
+    """
+    stem = Path(filename).stem
+
+    # 1. YYYY-MM-DD or YYYY_MM_DD
+    m_iso = re.search(r"(?<!\d)(\d{4})[-_](\d{2})[-_](\d{2})(?!\d)", stem)
+    if m_iso:
+        try:
+            y, m, d = int(m_iso.group(1)), int(m_iso.group(2)), int(m_iso.group(3))
+            if 2000 <= y <= 2100:
+                return datetime.date(y, m, d)
+        except ValueError:
+            pass
+
+    # 2. DD-MM-YYYY or DD_MM_YYYY
+    m_dmy_sep = re.search(r"(?<!\d)(\d{2})[-_](\d{2})[-_](\d{4})(?!\d)", stem)
+    if m_dmy_sep:
+        try:
+            d, m, y = int(m_dmy_sep.group(1)), int(m_dmy_sep.group(2)), int(m_dmy_sep.group(3))
+            if 2000 <= y <= 2100:
+                return datetime.date(y, m, d)
+        except ValueError:
+            pass
+
+    # 3. Compact DDMMYYYY (or YYYYMMDD fallback if DDMMYYYY invalid)
+    for m_compact in re.finditer(r"(?<!\d)(\d{8})(?!\d)", stem):
+        digits = m_compact.group(1)
+        # Try DDMMYYYY first per spec
+        try:
+            d, m, y = int(digits[0:2]), int(digits[2:4]), int(digits[4:8])
+            if 2000 <= y <= 2100:
+                return datetime.date(y, m, d)
+        except ValueError:
+            pass
+        # Fallback YYYYMMDD
+        try:
+            y, m, d = int(digits[0:4]), int(digits[4:6]), int(digits[6:8])
+            if 2000 <= y <= 2100:
+                return datetime.date(y, m, d)
+        except ValueError:
+            pass
+
+    return None
+
+
+def _worksheet_has_ce_anchors(ws) -> bool:
+    """Check first 35 rows of a worksheet for Pending Dues CE anchor headers."""
+    row_limit = 35
+    for idx, row in enumerate(ws.iter_rows(max_row=row_limit, values_only=True), start=1):
+        row_vals = [str(v or "").strip().upper() for v in row[:35]]
+        has_cust = any("CUSTOMER NAME" in v or "CUST NAME" in v for v in row_vals)
+        has_arrear = any("LAST ARREAR" in v or "ARREAR DATE" in v for v in row_vals)
+        has_dpd = any(v == "DPD" or " DPD" in v or "DPD " in v for v in row_vals)
+        if has_cust and has_arrear and has_dpd:
+            return True
+    return False
+
+
+def validate_baseline_upload(file_name: str, file_bytes: bytes) -> Tuple[bool, str]:
+    """
+    Validate that the uploaded file is a genuine Collection Efficiency workbook
+    (contains 'Pending Dues' sheet or CE Pending Dues headers) and NOT a receipt file.
+    """
+    if not file_name.lower().endswith(".xlsx"):
+        return False, "Baseline file must be an `.xlsx` workbook."
+
+    try:
+        wb = openpyxl.load_workbook(io.BytesIO(file_bytes), data_only=True, read_only=True)
+    except Exception as exc:
+        return False, f"Unable to open workbook as `.xlsx`: {exc}"
+
+    try:
+        sheets = wb.sheetnames
+        has_multi_sheets = (
+            "Pending Dues" in sheets
+            and "Collection Efficiency" in sheets
+            and "Bucket Movement" in sheets
+        )
+        if has_multi_sheets:
+            if _worksheet_has_ce_anchors(wb["Pending Dues"]):
+                return True, f"Verified Multi-Sheet CE Baseline ({len(sheets)} sheets)."
+            return False, "Sheet 'Pending Dues' is missing required headers ('CUSTOMER NAME', 'Last Arrear Date', 'DPD')."
+
+        if "Pending Dues" in sheets and _worksheet_has_ce_anchors(wb["Pending Dues"]):
+            return True, "Verified CE Baseline ('Pending Dues' sheet detected)."
+
+        active_ws = wb.active
+        if active_ws and _worksheet_has_ce_anchors(active_ws):
+            return True, f"Verified Single-Sheet CE Baseline (sheet '{active_ws.title}')."
+
+        return (
+            False,
+            "Invalid Baseline file: Could not find 'Pending Dues' sheet or CE headers "
+            "('CUSTOMER NAME', 'Last Arrear Date', 'DPD'). Receipt files cannot be uploaded here.",
+        )
+    finally:
+        wb.close()
+
+
+def validate_receipt_upload(file_name: str, file_bytes: bytes) -> Tuple[bool, str]:
+    """
+    Validate that the uploaded receipt file is NOT a CE Baseline report
+    and contains readable tabular receipt data.
+    """
+    ext = Path(file_name).suffix.lower()
+    if ext not in (".xlsx", ".xls", ".csv"):
+        return False, "Receipt file must be `.xlsx`, `.xls`, or `.csv`."
+
+    if ext == ".csv":
+        decoded = None
+        for enc in ("utf-8-sig", "utf-8", "latin1"):
+            try:
+                decoded = file_bytes.decode(enc)
+                break
+            except UnicodeDecodeError:
+                continue
+        if decoded is None:
+            return False, "Unable to decode CSV receipt file."
+
+        rows = [r for r in csv.reader(io.StringIO(decoded)) if any(str(c).strip() for c in r)]
+        if len(rows) < 2:
+            return False, "CSV receipt file appears empty (needs header + at least 1 receipt row)."
+
+        for row in rows[:20]:
+            row_upper = [str(c or "").strip().upper() for c in row]
+            if (
+                any("CUSTOMER NAME" in v for v in row_upper)
+                and any("LAST ARREAR" in v for v in row_upper)
+                and any(v == "DPD" for v in row_upper)
+            ):
+                return False, "This CSV looks like a Collection Efficiency report, not a Receipt Extract."
+        return True, f"Verified CSV Receipt Extract ({len(rows) - 1:,} rows)."
+
+    # Legacy binary .xls check (OLE2 magic header)
+    if ext == ".xls" and file_bytes[:8] == b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1":
+        return (
+            False,
+            "Legacy binary `.xls` format detected, which is not supported by openpyxl. "
+            "Please save the receipt file as `.xlsx` or `.csv` and re-upload.",
+        )
+
+    try:
+        wb = openpyxl.load_workbook(io.BytesIO(file_bytes), data_only=True, read_only=True)
+    except Exception as exc:
+        return False, f"Unable to open receipt workbook: {exc}"
+
+    try:
+        sheets = wb.sheetnames
+        if "Pending Dues" in sheets or "Collection Efficiency" in sheets or "Bucket Movement" in sheets:
+            return (
+                False,
+                "This file contains Collection Efficiency sheets ('Pending Dues' / 'Collection Efficiency'). "
+                "Please upload it in the Baseline Collection Efficiency Report card instead.",
+            )
+        ws = wb.active
+        if ws and _worksheet_has_ce_anchors(ws):
+            return (
+                False,
+                "This file contains Collection Efficiency headers ('CUSTOMER NAME', 'Last Arrear Date', 'DPD'). "
+                "Please upload it in the Baseline Collection Efficiency Report card instead.",
+            )
+
+        non_empty_rows = 0
+        if ws:
+            for row in ws.iter_rows(max_row=25, values_only=True):
+                if any(v is not None and str(v).strip() != "" for v in row):
+                    non_empty_rows += 1
+        if non_empty_rows < 2:
+            return False, "Uploaded receipt workbook appears empty (requires header row + data rows)."
+
+        return True, f"Verified Excel Receipt Extract (sheet '{ws.title}')."
+    finally:
+        wb.close()
+
+
+def format_file_size(num_bytes: int) -> str:
+    if num_bytes < 1024:
+        return f"{num_bytes} B"
+    if num_bytes < 1024 * 1024:
+        return f"{num_bytes / 1024:.1f} KB"
+    return f"{num_bytes / (1024 * 1024):.2f} MB"
+
+
+def run_isolated_pipeline(
+    baseline_bytes: bytes,
+    baseline_name: str,
+    receipt_bytes: bytes,
+    receipt_name: str,
+    target_date: datetime.date,
+    config: Dict[str, Any],
+    archive_copy: bool,
+) -> Dict[str, Any]:
+    """
+    Execute the full Collection Efficiency reconciliation inside an isolated
+    tempfile.TemporaryDirectory() using the existing pipeline modules directly.
+    """
+    run_date_str = target_date.strftime("%d-%m-%Y")
+    output_filename = f"Collection_Efficiency_{run_date_str}.xlsx"
+
+    with tempfile.TemporaryDirectory(prefix="ce_pipeline_") as tmp_dir:
+        tmp_path = Path(tmp_dir)
+        baseline_tmp = tmp_path / baseline_name
+        receipt_tmp = tmp_path / receipt_name
+        output_tmp = tmp_path / output_filename
+
+        baseline_tmp.write_bytes(baseline_bytes)
+        receipt_tmp.write_bytes(receipt_bytes)
+
+        receipts = load_receipts(receipt_tmp, config.get("receipt_columns", {}))
+        baseline_data = load_baseline_workbook(baseline_tmp)
+
+        detected_mode = baseline_data["mode"]
+        mode_text = (
+            "DAY 1 SINGLE-SHEET AUTO-SPLIT"
+            if detected_mode == "SINGLE_SHEET"
+            else "DAY 2+ MULTI-SHEET ROLLING"
+        )
+
+        input_customers = baseline_data["pending_dues"][0]
+        input_total = len(input_customers)
+        input_unique = len({c["loan_id"] for c in input_customers if c.get("loan_id")})
+        input_dups = input_total - input_unique
+
+        reconciled = reconcile_daily(baseline_data, receipts, target_date, config)
+        kpi = reconciled["kpi_summary"]
+        matched_accounts = sum(1 for c in input_customers if (c.get("paid_today") or 0.0) > 0.001)
+        cleared_today = len(reconciled["today_cleared"])
+        output_active_mem = len(reconciled["active_customers"])
+
+        write_collection_workbook(output_tmp, reconciled, target_date, ASSETS_DIR)
+
+        # Strict post-write verification directly from generated .xlsx
+        verified_data = load_baseline_workbook(output_tmp)
+        verified_output = len(verified_data["pending_dues"][0])
+        expected_output = input_total - cleared_today
+        variance = verified_output - expected_output
+        audit_passed = (verified_output == output_active_mem == expected_output)
+
+        audit = {
+            "input_total": input_total,
+            "input_unique": input_unique,
+            "input_dups": input_dups,
+            "receipts_loaded": len(receipts),
+            "matched_accounts": matched_accounts,
+            "cleared_today": cleared_today,
+            "expected_output": expected_output,
+            "verified_output": verified_output,
+            "std_cases": max(0, verified_output - kpi["npa_cases"]),
+            "variance": variance,
+            "passed": audit_passed,
+        }
+
+        output_bytes = output_tmp.read_bytes()
+
+        archived_path: Optional[Path] = None
+        if archive_copy:
+            ARCHIVE_OUTPUTS_DIR.mkdir(parents=True, exist_ok=True)
+            archived_path = ARCHIVE_OUTPUTS_DIR / output_filename
+            shutil.copy2(output_tmp, archived_path)
+
+    unmatched_csv_path = export_unmatched_csv(run_date_str, reconciled["unmatched_receipts"])
+    email_draft = build_email_draft(
+        run_date=target_date,
+        output_filename=output_filename,
+        reconciled=reconciled,
+        audit=audit,
+        config=config,
+    )
+
+    append_streamlit_log(
+        run_date_str,
+        f"Run Completed | Mode={mode_text} | Baseline={baseline_name} | Receipts={receipt_name} | "
+        f"Input={input_total}, Cleared={cleared_today}, Output={verified_output}, "
+        f"Audit={'PASS' if audit_passed else 'FAIL'} | Archived={archived_path is not None}",
+    )
+
+    return {
+        "output_filename": output_filename,
+        "output_bytes": output_bytes,
+        "target_date": target_date,
+        "run_date_str": run_date_str,
+        "mode_text": mode_text,
+        "kpi": kpi,
+        "audit": audit,
+        "email_draft": email_draft,
+        "archived_path": str(archived_path) if archived_path else None,
+        "unmatched_csv_path": str(unmatched_csv_path) if unmatched_csv_path else None,
+    }
+
+
+# ---------------------------------------------------------------------------
+# STREAMLIT UI & LAYOUT
+# ---------------------------------------------------------------------------
+
+def apply_enterprise_css() -> None:
+    st.markdown(
+        """
+        <style>
+        .block-container {
+            padding-top: 1.4rem;
+            padding-bottom: 2.2rem;
+            max-width: 1400px;
+        }
+        .ce-header-title {
+            font-size: 1.75rem;
+            font-weight: 700;
+            color: #1F4E78;
+            margin: 0;
+            line-height: 1.2;
+        }
+        .ce-header-subtitle {
+            font-size: 0.95rem;
+            color: #4A5568;
+            margin: 0.2rem 0 0 0;
+        }
+        .ce-session-badge {
+            background-color: #EEF4FA;
+            border: 1px solid #C5D6E8;
+            border-radius: 6px;
+            padding: 0.45rem 0.85rem;
+            font-size: 0.86rem;
+            color: #1F4E78;
+            font-weight: 600;
+            text-align: right;
+            display: inline-block;
+        }
+        .ce-flow-badge {
+            background-color: #F4F7FB;
+            border-left: 4px solid #1F4E78;
+            border-radius: 4px;
+            padding: 0.65rem 0.9rem;
+            font-size: 0.93rem;
+            color: #1A202C;
+            margin: 0.35rem 0 0.65rem 0;
+        }
+        .ce-card-heading {
+            font-size: 1.12rem;
+            font-weight: 700;
+            color: #1F4E78;
+            margin-bottom: 0.1rem;
+        }
+        .ce-attachment-pill {
+            background-color: #EDF7ED;
+            border: 1px solid #B7DFB9;
+            border-radius: 6px;
+            padding: 0.5rem 0.8rem;
+            font-size: 0.88rem;
+            color: #1E4620;
+            font-weight: 600;
+            margin-bottom: 0.65rem;
+        }
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
+
+
+def main() -> None:
+    logo_path = detect_logo_file()
+    page_icon = None
+    if logo_path:
+        try:
+            page_icon = Image.open(logo_path)
+        except Exception:
+            page_icon = None
+
+    st.set_page_config(
+        page_title="Daily Collection Efficiency & NPA Reconciliation",
+        page_icon=page_icon,
+        layout="wide",
+    )
+    apply_enterprise_css()
+
+    config = load_app_config()
+    zoho_env = load_zoho_env()
+    active_sender = zoho_env.get("from_email") or "Not Configured (.env)"
+
+    # Initialize persistent session state defaults
+    if "baseline_date_input" not in st.session_state:
+        st.session_state["baseline_date_input"] = datetime.date.today() - datetime.timedelta(days=1)
+    if "receipt_date_input" not in st.session_state:
+        st.session_state["receipt_date_input"] = datetime.date.today()
+    if "target_date_input" not in st.session_state:
+        st.session_state["target_date_input"] = datetime.date.today()
+    if "mail_to" not in st.session_state:
+        st.session_state["mail_to"] = zoho_env.get("default_to", "")
+    if "mail_cc" not in st.session_state:
+        st.session_state["mail_cc"] = zoho_env.get("default_cc", "")
+    if "mail_bcc" not in st.session_state:
+        st.session_state["mail_bcc"] = zoho_env.get("default_bcc", "")
+
+    # -----------------------------------------------------------------------
+    # TOP HEADER BAR
+    # -----------------------------------------------------------------------
+    h_logo_col, h_title_col, h_session_col = st.columns([0.9, 5.1, 2.5], vertical_alignment="center")
+    with h_logo_col:
+        if logo_path and logo_path.exists():
+            st.image(str(logo_path), width=110)
+    with h_title_col:
+        st.markdown(
+            '<div class="ce-header-title">Daily Collection Efficiency &amp; NPA Reconciliation</div>'
+            '<div class="ce-header-subtitle">MIS &amp; Portfolio Analytics</div>',
+            unsafe_allow_html=True,
+        )
+    with h_session_col:
+        st.markdown(
+            f'<div style="text-align:right;">'
+            f'<span class="ce-session-badge">Active Session: {active_sender}</span>'
+            f'</div>',
+            unsafe_allow_html=True,
+        )
+
+    st.divider()
+
+    # -----------------------------------------------------------------------
+    # SECTION 1: SIDE-BY-SIDE UPLOAD CARDS
+    # -----------------------------------------------------------------------
+    col_left, col_right = st.columns(2, gap="large")
+
+    baseline_valid = False
+    baseline_bytes: Optional[bytes] = None
+    baseline_name = ""
+
+    with col_left:
+        with st.container(border=True):
+            st.markdown('<div class="ce-card-heading">Baseline Collection Efficiency Report</div>', unsafe_allow_html=True)
+            st.caption("Note for Finance Team: Upload the previous saved Collection Efficiency report (.xlsx) here.")
+
+            u_col, d_col = st.columns([1.45, 1.0], gap="medium")
+            with u_col:
+                baseline_file = st.file_uploader(
+                    "Upload Previous CE Report (.xlsx)",
+                    type=["xlsx"],
+                    key="baseline_uploader",
+                )
+
+            if baseline_file is not None:
+                baseline_name = baseline_file.name
+                baseline_bytes = baseline_file.getvalue()
+                file_sig = f"{baseline_name}:{len(baseline_bytes)}"
+                if st.session_state.get("_last_baseline_sig") != file_sig:
+                    st.session_state["_last_baseline_sig"] = file_sig
+                    extracted_dt = extract_date_from_filename(baseline_name)
+                    if extracted_dt:
+                        st.session_state["baseline_date_input"] = extracted_dt
+
+            with d_col:
+                baseline_date = st.date_input(
+                    "Baseline Report Date",
+                    format="DD-MM-YYYY",
+                    key="baseline_date_input",
+                )
+
+            if baseline_file is not None and baseline_bytes is not None:
+                ok_base, msg_base = validate_baseline_upload(baseline_name, baseline_bytes)
+                baseline_valid = ok_base
+                if ok_base:
+                    st.success(f"{msg_base} ({format_file_size(len(baseline_bytes))})")
+                else:
+                    st.error(msg_base)
+
+    receipt_valid = False
+    receipt_bytes: Optional[bytes] = None
+    receipt_name = ""
+
+    with col_right:
+        with st.container(border=True):
+            st.markdown('<div class="ce-card-heading">Daily Collection Receipt Extract</div>', unsafe_allow_html=True)
+            st.caption("Note for Finance Team: Upload today's daily collection receipt file (.xlsx, .xls, or .csv) here.")
+
+            u_col2, d_col2 = st.columns([1.45, 1.0], gap="medium")
+            with u_col2:
+                receipt_file = st.file_uploader(
+                    "Upload Daily Receipts (.xlsx, .xls, .csv)",
+                    type=["xlsx", "xls", "csv"],
+                    key="receipt_uploader",
+                )
+
+            if receipt_file is not None:
+                receipt_name = receipt_file.name
+                receipt_bytes = receipt_file.getvalue()
+                file_sig2 = f"{receipt_name}:{len(receipt_bytes)}"
+                if st.session_state.get("_last_receipt_sig") != file_sig2:
+                    st.session_state["_last_receipt_sig"] = file_sig2
+                    extracted_rcpt_dt = extract_date_from_filename(receipt_name)
+                    if extracted_rcpt_dt:
+                        st.session_state["receipt_date_input"] = extracted_rcpt_dt
+
+            with d_col2:
+                receipt_date = st.date_input(
+                    "Receipt Extract Date",
+                    format="DD-MM-YYYY",
+                    key="receipt_date_input",
+                )
+
+            if receipt_file is not None and receipt_bytes is not None:
+                ok_rcpt, msg_rcpt = validate_receipt_upload(receipt_name, receipt_bytes)
+                receipt_valid = ok_rcpt
+                if ok_rcpt:
+                    st.success(f"{msg_rcpt} ({format_file_size(len(receipt_bytes))})")
+                else:
+                    st.error(msg_rcpt)
+
+    # -----------------------------------------------------------------------
+    # SECTION 2: REPORT GENERATION & TARGET DATE BAR
+    # -----------------------------------------------------------------------
+    with st.container(border=True):
+        st.markdown('<div class="ce-card-heading">Report Generation &amp; Target Date</div>', unsafe_allow_html=True)
+
+        t_col1, t_col2, t_col3 = st.columns([1.2, 2.2, 1.4], vertical_alignment="bottom", gap="medium")
+        with t_col1:
+            target_date = st.date_input(
+                "Target Report Date",
+                format="DD-MM-YYYY",
+                key="target_date_input",
+            )
+        with t_col2:
+            b_str = baseline_date.strftime("%d-%m-%Y")
+            r_str = receipt_date.strftime("%d-%m-%Y")
+            t_str = target_date.strftime("%d-%m-%Y")
+            st.markdown(
+                f'<div class="ce-flow-badge">'
+                f'<strong>Flow:</strong> CE Baseline (<code>{b_str}</code>) + '
+                f'Receipts (<code>{r_str}</code>) &rarr; '
+                f'<code>Collection_Efficiency_{t_str}.xlsx</code>'
+                f'</div>',
+                unsafe_allow_html=True,
+            )
+        with t_col3:
+            archive_copy = st.checkbox(
+                r"Also archive a copy to D:\Collection_Efficiency_Data\02_Daily_Outputs",
+                value=True,
+                key="archive_checkbox",
+            )
+
+        date_guard_invalid = baseline_date >= target_date
+        if date_guard_invalid:
+            st.warning(
+                f"Target Report Date ({t_str}) must be strictly after Baseline Report Date ({b_str}) "
+                "to prevent double-deducting receipts."
+            )
+
+        can_run = baseline_valid and receipt_valid and not date_guard_invalid
+        run_clicked = st.button(
+            "Run & Generate CE Output",
+            type="primary",
+            disabled=not can_run,
+            use_container_width=False,
+        )
+
+        if run_clicked and baseline_bytes is not None and receipt_bytes is not None:
+            with st.spinner("Running reconciliation, live formulas & strict audit checks..."):
+                try:
+                    result = run_isolated_pipeline(
+                        baseline_bytes=baseline_bytes,
+                        baseline_name=baseline_name,
+                        receipt_bytes=receipt_bytes,
+                        receipt_name=receipt_name,
+                        target_date=target_date,
+                        config=config,
+                        archive_copy=archive_copy,
+                    )
+                    st.session_state["ce_run_result"] = result
+
+                    # Pre-populate Mail Subject & Body from email_drafter.py
+                    draft = result["email_draft"]
+                    st.session_state["mail_subject"] = draft["subject"]
+                    raw_text = draft["text"]
+                    body_start = raw_text.find("Dear Team,")
+                    st.session_state["mail_body"] = raw_text[body_start:] if body_start != -1 else raw_text
+                    st.session_state.pop("last_mail_status", None)
+
+                    if not result["audit"]["passed"]:
+                        st.error(
+                            f"Strict Account Audit Failed (Variance: {result['audit']['variance']:+d}). "
+                            "Please inspect the generated output carefully."
+                        )
+                    else:
+                        st.success(f"Generated {result['output_filename']} successfully.")
+                except Exception as exc:
+                    st.error(f"Reconciliation failed: {exc}")
+
+    # -----------------------------------------------------------------------
+    # SECTION 3: TWO-COLUMN OUTPUT DOWNLOAD & SEND MAIL WORKSPACE
+    # -----------------------------------------------------------------------
+    run_result: Optional[Dict[str, Any]] = st.session_state.get("ce_run_result")
+    if run_result:
+        out_col, mail_col = st.columns(2, gap="large")
+
+        with out_col:
+            with st.container(border=True):
+                st.markdown('<div class="ce-card-heading">Reconciliation Output &amp; Download</div>', unsafe_allow_html=True)
+                audit = run_result["audit"]
+                kpi = run_result["kpi"]
+
+                if audit["passed"]:
+                    st.success("[PASS] EXACT MATCH (Input - Cleared = Generated Output)")
+                else:
+                    st.error(f"[FAIL] MISMATCH DETECTED (Variance: {audit['variance']:+d})")
+
+                st.caption(f"Execution Mode: **{run_result['mode_text']}**")
+
+                m1, m2, m3, m4 = st.columns(4)
+                m1.metric("Input Accounts", f"{audit['input_total']:,}")
+                m2.metric("Cleared Today", f"{audit['cleared_today']:,}")
+                m3.metric("Output Active", f"{audit['verified_output']:,}")
+                m4.metric("Unmatched Receipts", f"{kpi['unmatched_count']:,}")
+
+                m5, m6, m7 = st.columns(3)
+                m5.metric("Standard (<=90 DPD)", f"{audit['std_cases']:,}")
+                m6.metric("NPA (>90 DPD)", f"{kpi['npa_cases']:,}")
+                m7.metric("Overall Eff. (D/A)", f"{kpi['efficiency_pct']:.2f}%")
+
+                st.markdown(
+                    f"- **Today's Overdue Collected:** Rs. {format_inr(kpi['total_overdue_coll'])} "
+                    f"(Std: Rs. {format_inr(kpi['overdue_coll_std'])} | NPA: Rs. {format_inr(kpi['overdue_coll_npa'])})\n"
+                    f"- **4th Sheet (`Cleared Clients`):** {'Included' if kpi['cleared_sheet_created'] else 'Not Needed (0 Cleared)'}"
+                )
+                if run_result.get("archived_path"):
+                    st.caption(f"Archived to: `{run_result['archived_path']}`")
+                if run_result.get("unmatched_csv_path"):
+                    st.caption(f"Unmatched Log: `{run_result['unmatched_csv_path']}`")
+
+                st.download_button(
+                    label=f"Download {run_result['output_filename']}",
+                    data=run_result["output_bytes"],
+                    file_name=run_result["output_filename"],
+                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    type="primary",
+                    use_container_width=True,
+                )
+
+        with mail_col:
+            with st.container(border=True):
+                st.markdown('<div class="ce-card-heading">Send Mail &mdash; Zoho OAuth2</div>', unsafe_allow_html=True)
+                att_size = format_file_size(len(run_result["output_bytes"]))
+                st.markdown(
+                    f'<div class="ce-attachment-pill">'
+                    f'Auto-Attached: {run_result["output_filename"]} ({att_size})'
+                    f'</div>',
+                    unsafe_allow_html=True,
+                )
+
+                to_raw = st.text_area(
+                    "To (Required — separate multiple emails with comma, semicolon, or newline)",
+                    key="mail_to",
+                    height=68,
+                    placeholder="operations@ahamhfc.com, leadership@ahamhfc.com",
+                )
+                cc_col, bcc_col = st.columns(2, gap="small")
+                with cc_col:
+                    cc_raw = st.text_area("CC (Optional)", key="mail_cc", height=68)
+                with bcc_col:
+                    bcc_raw = st.text_area("BCC (Optional)", key="mail_bcc", height=68)
+
+                to_valid, to_invalid = parse_recipients(to_raw)
+                cc_valid, cc_invalid = parse_recipients(cc_raw)
+                bcc_valid, bcc_invalid = parse_recipients(bcc_raw)
+
+                all_invalid = to_invalid + cc_invalid + bcc_invalid
+                if all_invalid:
+                    st.warning(f"Invalid email address(es): {', '.join(all_invalid)}")
+
+                subject_val = st.text_input("Subject", key="mail_subject")
+                body_val = st.text_area("Email Content", key="mail_body", height=235)
+
+                send_disabled = (len(to_valid) == 0) or (len(all_invalid) > 0) or (not subject_val.strip())
+                if st.button(
+                    "Send Mail with Attachment",
+                    type="primary",
+                    disabled=send_disabled,
+                    use_container_width=True,
+                ):
+                    with st.spinner("Authenticating with Zoho OAuth2 & sending email..."):
+                        try:
+                            client = ZohoMailClient()
+                            send_res = client.send_mail(
+                                to_recipients=to_valid,
+                                cc_recipients=cc_valid,
+                                bcc_recipients=bcc_valid,
+                                subject=subject_val,
+                                body_text=body_val,
+                                attachment_bytes=run_result["output_bytes"],
+                                attachment_filename=run_result["output_filename"],
+                                is_html=False,
+                            )
+                            append_streamlit_log(
+                                run_result["run_date_str"],
+                                f"MAIL SENT via Zoho OAuth2 | From={send_res['from']} | "
+                                f"To={','.join(to_valid)} | CC={','.join(cc_valid)} | "
+                                f"BCC={','.join(bcc_valid)} | Attachment={run_result['output_filename']} | "
+                                f"MessageID={send_res.get('message_id', '')}",
+                            )
+                            st.session_state["last_mail_status"] = (
+                                f"Mail sent successfully from {send_res['from']} to {', '.join(to_valid)} "
+                                f"with attachment {run_result['output_filename']}."
+                            )
+                        except ZohoMailError as exc:
+                            append_streamlit_log(
+                                run_result["run_date_str"],
+                                f"MAIL FAILED | Error={exc}",
+                            )
+                            st.error(f"Zoho Mail Error: {exc}")
+                        except Exception as exc:
+                            append_streamlit_log(
+                                run_result["run_date_str"],
+                                f"MAIL FAILED | UnexpectedError={exc}",
+                            )
+                            st.error(f"Unexpected Mail Error: {exc}")
+
+                if st.session_state.get("last_mail_status"):
+                    st.success(st.session_state["last_mail_status"])
+
+
+if __name__ == "__main__":
+    main()
+

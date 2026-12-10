@@ -1,0 +1,21 @@
+{
+  "receipts_dir": "D:/Collection_Efficiency_Data/01_Daily_Receipts",
+  "outputs_dir": "D:/Collection_Efficiency_Data/02_Daily_Outputs",
+  "logs_dir": "D:/Collection_Efficiency_Data/03_Logs",
+  "assets_dir": "assets",
+  "company_name": "AHAM Housing Finance",
+  "email_signoff": "Operations",
+  "receipt_columns": {
+    "loan_id": "Account",
+    "paid_amount": "Amount",
+    "receipt_date": "Receipt Date"
+  },
+  "cleared_sheet_mode": "daily",
+  "monthly_overrides": {
+    "total_aum_cr": null,
+    "total_cust_count": null,
+    "current_month_demand_npa": null,
+    "current_month_demand_std": null,
+    "add_unmatched_to_current_month_coll": false
+  }
+}
