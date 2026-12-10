@@ -15,7 +15,7 @@ import shutil
 import sys
 import tempfile
 from pathlib import Path
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import openpyxl
 import streamlit as st
@@ -25,6 +25,12 @@ BASE_DIR = Path(__file__).resolve().parent
 if str(BASE_DIR) not in sys.path:
     sys.path.insert(0, str(BASE_DIR))
 
+from bucket_builder import (
+    BUCKETS,
+    compute_month_end_bucket_summary,
+    enhance_workbook_buckets,
+    extract_bucket_summary_from_ce_workbook,
+)
 from email_drafter import build_email_draft, format_inr
 from excel_writer import write_collection_workbook
 from loader import load_baseline_workbook, load_receipts
@@ -320,6 +326,8 @@ def run_isolated_pipeline(
     target_date: datetime.date,
     config: Dict[str, Any],
     archive_copy: bool,
+    baseline_date: Optional[datetime.date] = None,
+    month_end_uploads: Optional[List[Tuple[str, bytes, datetime.date]]] = None,
 ) -> Dict[str, Any]:
     """
     Execute the full Collection Efficiency reconciliation inside an isolated
@@ -327,6 +335,15 @@ def run_isolated_pipeline(
     """
     run_date_str = target_date.strftime("%d-%m-%Y")
     output_filename = f"Collection_Efficiency_{run_date_str}.xlsx"
+
+    # 1. Extract Previous Baseline Bucket summary & compute Month-End Snapshot summaries
+    previous_baseline_summary = extract_bucket_summary_from_ce_workbook(
+        baseline_bytes, fallback_date=baseline_date
+    )
+    month_end_summaries = [
+        compute_month_end_bucket_summary(f_bytes, f_name, snap_dt)
+        for (f_name, f_bytes, snap_dt) in (month_end_uploads or [])
+    ]
 
     with tempfile.TemporaryDirectory(prefix="ce_pipeline_") as tmp_dir:
         tmp_path = Path(tmp_dir)
@@ -360,6 +377,15 @@ def run_isolated_pipeline(
 
         write_collection_workbook(output_tmp, reconciled, target_date, ASSETS_DIR)
 
+        # Enhance Bucket Movement sheet with side-by-side Previous Baseline + Month-End blocks
+        base_output_bytes = output_tmp.read_bytes()
+        enhanced_bytes = enhance_workbook_buckets(
+            xlsx_bytes=base_output_bytes,
+            previous_baseline_summary=previous_baseline_summary,
+            month_end_summaries=month_end_summaries or None,
+        )
+        output_tmp.write_bytes(enhanced_bytes)
+
         # Strict post-write verification directly from generated .xlsx
         verified_data = load_baseline_workbook(output_tmp)
         verified_output = len(verified_data["pending_dues"][0])
@@ -381,7 +407,10 @@ def run_isolated_pipeline(
             "passed": audit_passed,
         }
 
-        output_bytes = output_tmp.read_bytes()
+        output_bytes = enhanced_bytes
+        current_target_summary = extract_bucket_summary_from_ce_workbook(
+            output_bytes, fallback_date=target_date
+        )
 
         archived_path: Optional[Path] = None
         if archive_copy:
@@ -402,7 +431,8 @@ def run_isolated_pipeline(
         run_date_str,
         f"Run Completed | Mode={mode_text} | Baseline={baseline_name} | Receipts={receipt_name} | "
         f"Input={input_total}, Cleared={cleared_today}, Output={verified_output}, "
-        f"Audit={'PASS' if audit_passed else 'FAIL'} | Archived={archived_path is not None}",
+        f"MonthEndSnapshots={len(month_end_summaries)} | Audit={'PASS' if audit_passed else 'FAIL'} | "
+        f"Archived={archived_path is not None}",
     )
 
     return {
@@ -414,6 +444,9 @@ def run_isolated_pipeline(
         "kpi": kpi,
         "audit": audit,
         "email_draft": email_draft,
+        "current_target_summary": current_target_summary,
+        "previous_baseline_summary": previous_baseline_summary,
+        "month_end_count": len(month_end_summaries),
         "archived_path": str(archived_path) if archived_path else None,
         "unmatched_csv_path": str(unmatched_csv_path) if unmatched_csv_path else None,
     }
@@ -507,8 +540,103 @@ def apply_enterprise_css() -> None:
             font-weight: 600;
             margin-bottom: 0.65rem;
         }
+        .ce-bucket-table {
+            width: 100%;
+            border-collapse: collapse;
+            font-size: 0.84rem;
+            margin: 6px 0 10px 0;
+        }
+        .ce-bucket-table th {
+            background-color: #1F4E78;
+            color: #FFFFFF;
+            padding: 6px 8px;
+            border: 1px solid rgba(128,128,128,0.3);
+            text-align: right;
+            font-weight: 700;
+        }
+        .ce-bucket-table th:first-child {
+            text-align: left;
+        }
+        .ce-bucket-table td {
+            padding: 5px 8px;
+            border: 1px solid rgba(128,128,128,0.28);
+            text-align: right;
+            color: var(--text-color);
+            background: transparent;
+        }
+        .ce-bucket-table td:first-child {
+            text-align: left;
+            font-weight: 600;
+        }
+        .ce-bucket-table tr.ce-row-highlight td {
+            background: var(--secondary-background-color);
+            font-weight: 700;
+        }
+        .ce-delta-badge {
+            background: var(--secondary-background-color);
+            border-left: 4px solid #1F4E78;
+            border: 1px solid rgba(128,128,128,0.3);
+            border-left-width: 4px;
+            border-radius: 6px;
+            padding: 6px 10px;
+            font-size: 0.83rem;
+            color: var(--text-color);
+            font-weight: 600;
+            margin-top: 4px;
+        }
         </style>
         """,
+        unsafe_allow_html=True,
+    )
+
+
+def _default_month_end_date(months_back: int) -> datetime.date:
+    """Return the last calendar day of the month N months prior to today."""
+    today = datetime.date.today()
+    first_of_curr = today.replace(day=1)
+    d = first_of_curr
+    for _ in range(max(1, months_back)):
+        last_prev = d - datetime.timedelta(days=1)
+        d = last_prev.replace(day=1)
+    # Next month's 1st minus 1 day = end of month
+    if d.month == 12:
+        return datetime.date(d.year, 12, 31)
+    return datetime.date(d.year, d.month + 1, 1) - datetime.timedelta(days=1)
+
+
+def render_bucket_comparison_table(summary: Dict[str, Any]) -> None:
+    """Render a compact 6-row BucketWise comparison table inside the UI."""
+    metrics = summary.get("metrics", {})
+    cnt = metrics.get("Count", {})
+    pos = metrics.get("POS (value)", {})
+    aum = metrics.get("Total AUM", {})
+    cust = metrics.get("Cust Count", {})
+    pos_aum = metrics.get("POS/AUM", {})
+    pct_cust = metrics.get("% in Cust Count", {})
+
+    rows_spec = [
+        ("Count", [f"{int(round(float(cnt.get(b, 0) or 0))):,}" for b in BUCKETS], False),
+        ("POS (Cr.)", [f"{float(pos.get(b, 0.0) or 0.0):.2f}" for b in BUCKETS], False),
+        ("Total AUM", [f"{float(aum.get(b, 0.0) or 0.0):.2f}" for b in BUCKETS], False),
+        ("Cust Count", [f"{int(round(float(cust.get(b, 0) or 0))):,}" for b in BUCKETS], False),
+        ("POS / AUM %", [f"{float(pos_aum.get(b, 0.0) or 0.0) * 100:.2f}%" for b in BUCKETS], True),
+        ("% in Cust Count", [f"{float(pct_cust.get(b, 0.0) or 0.0) * 100:.2f}%" for b in BUCKETS], True),
+    ]
+
+    th_html = "".join(f"<th>{html.escape(h)}</th>" for h in (["Bucket"] + BUCKETS))
+    tr_list = []
+    for lbl, vals, highlight in rows_spec:
+        cls = ' class="ce-row-highlight"' if highlight else ""
+        tds = f"<td>{html.escape(lbl)}</td>" + "".join(
+            f"<td>{html.escape(v)}</td>" for v in vals
+        )
+        tr_list.append(f"<tr{cls}>{tds}</tr>")
+
+    st.markdown(
+        f'<table class="ce-bucket-table">'
+        f"<thead><tr>{th_html}</tr></thead>"
+        f"<tbody>{''.join(tr_list)}</tbody>"
+        f"</table>",
         unsafe_allow_html=True,
     )
 
@@ -660,6 +788,71 @@ def main() -> None:
                     st.error(msg_rcpt)
 
     # -----------------------------------------------------------------------
+    # SECTION 1B: HISTORICAL MONTH-END BUCKET SNAPSHOTS (DYNAMIC BUCKET BUILDER)
+    # -----------------------------------------------------------------------
+    with st.container(border=True):
+        st.markdown(
+            '<div class="ce-card-heading">Historical Month-End Bucket Snapshots (Dynamic Bucket Builder)</div>',
+            unsafe_allow_html=True,
+        )
+        st.caption(
+            "Optional: Upload up to 4 Month-End portfolio dumps (.xlsx, .xls, or .csv) to dynamically "
+            "compute and replace the historical BucketWise blocks in the generated Excel workbook."
+        )
+
+        me_cols = st.columns(4, gap="medium")
+        me_labels = [
+            "Month-End File 1",
+            "Month-End File 2",
+            "Month-End File 3",
+            "Month-End File 4 (Optional)",
+        ]
+        month_end_uploads: List[Tuple[str, bytes, datetime.date]] = []
+        month_end_errors = False
+
+        for idx, (m_col, m_label) in enumerate(zip(me_cols, me_labels), start=1):
+            date_key = f"me_date_{idx}"
+            sig_key = f"_last_me_sig_{idx}"
+            if date_key not in st.session_state:
+                st.session_state[date_key] = _default_month_end_date(idx)
+
+            with m_col:
+                with st.container(border=True):
+                    st.markdown(f"**{m_label}**")
+                    me_file = st.file_uploader(
+                        "Upload Portfolio Dump",
+                        type=["xlsx", "xls", "csv"],
+                        key=f"me_uploader_{idx}",
+                        label_visibility="collapsed",
+                    )
+                    if me_file is not None:
+                        me_name = me_file.name
+                        me_bytes = me_file.getvalue()
+                        me_sig = f"{me_name}:{len(me_bytes)}"
+                        if st.session_state.get(sig_key) != me_sig:
+                            st.session_state[sig_key] = me_sig
+                            ext_me_dt = extract_date_from_filename(me_name)
+                            if ext_me_dt:
+                                st.session_state[date_key] = ext_me_dt
+
+                    snap_dt = st.date_input(
+                        "Snapshot Date",
+                        format="DD-MM-YYYY",
+                        key=date_key,
+                    )
+
+                    if me_file is not None:
+                        me_name = me_file.name
+                        me_bytes = me_file.getvalue()
+                        ext = Path(me_name).suffix.lower()
+                        if ext == ".xls" and me_bytes[:8] == b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1":
+                            st.error("Legacy binary .xls unsupported; save as .xlsx or .csv.")
+                            month_end_errors = True
+                        else:
+                            month_end_uploads.append((me_name, me_bytes, snap_dt))
+                            st.success(f"Ready ({format_file_size(len(me_bytes))})")
+
+    # -----------------------------------------------------------------------
     # SECTION 2: REPORT GENERATION & TARGET DATE BAR
     # -----------------------------------------------------------------------
     with st.container(border=True):
@@ -681,7 +874,7 @@ def main() -> None:
         r_str = receipt_date.strftime("%d-%m-%Y")
         t_str = target_date.strftime("%d-%m-%Y")
         date_guard_invalid = baseline_date >= target_date
-        can_run = baseline_valid and receipt_valid and not date_guard_invalid
+        can_run = baseline_valid and receipt_valid and not date_guard_invalid and not month_end_errors
 
         with c_flow:
             flow_text = f"Flow: CE ({b_str}) + Receipts ({r_str}) \u2192 Collection_Efficiency_{t_str}.xlsx"
@@ -724,6 +917,8 @@ def main() -> None:
                         target_date=target_date,
                         config=config,
                         archive_copy=archive_copy,
+                        baseline_date=baseline_date,
+                        month_end_uploads=month_end_uploads,
                     )
                     st.session_state["ce_run_result"] = result
 
@@ -746,10 +941,43 @@ def main() -> None:
                     st.error(f"Reconciliation failed: {exc}")
 
     # -----------------------------------------------------------------------
-    # SECTION 3: TWO-COLUMN OUTPUT DOWNLOAD & SEND MAIL WORKSPACE
+    # SECTION 2B & 3: BUCKET COMPARISON + OUTPUT DOWNLOAD & SEND MAIL WORKSPACE
     # -----------------------------------------------------------------------
     run_result: Optional[Dict[str, Any]] = st.session_state.get("ce_run_result")
     if run_result:
+        curr_bucket = run_result.get("current_target_summary")
+        prev_bucket = run_result.get("previous_baseline_summary")
+        if curr_bucket and prev_bucket:
+            with st.container(border=True):
+                st.markdown(
+                    '<div class="ce-card-heading">Bucket-Wise Portfolio Comparison (Today vs. Previous Baseline)</div>',
+                    unsafe_allow_html=True,
+                )
+                b_left, b_right = st.columns(2, gap="large")
+                with b_left:
+                    st.markdown(f"**Target Date Bucket: {curr_bucket['date_str']} (Current)**")
+                    render_bucket_comparison_table(curr_bucket)
+
+                    curr_cnt = int(curr_bucket["metrics"]["Count"].get("Total", 0) or 0)
+                    prev_cnt = int(prev_bucket["metrics"]["Count"].get("Total", 0) or 0)
+                    curr_pos = float(curr_bucket["metrics"]["POS (value)"].get("Total", 0.0) or 0.0)
+                    prev_pos = float(prev_bucket["metrics"]["POS (value)"].get("Total", 0.0) or 0.0)
+                    delta_cnt = curr_cnt - prev_cnt
+                    delta_pos = curr_pos - prev_pos
+                    cnt_pct = (delta_cnt / prev_cnt * 100.0) if prev_cnt > 0 else 0.0
+                    pos_pct = (delta_pos / prev_pos * 100.0) if prev_pos > 0 else 0.0
+                    st.markdown(
+                        f'<div class="ce-delta-badge">'
+                        f'Day-over-Day Change &mdash; Total Count: <code>{delta_cnt:+d} ({cnt_pct:+.2f}%)</code> | '
+                        f'Total Overdue POS: <code>{delta_pos:+.2f} Cr. ({pos_pct:+.2f}%)</code>'
+                        f'</div>',
+                        unsafe_allow_html=True,
+                    )
+
+                with b_right:
+                    st.markdown(f"**Previous Baseline Bucket: {prev_bucket['date_str']} (Last Uploaded CE)**")
+                    render_bucket_comparison_table(prev_bucket)
+
         out_col, mail_col = st.columns(2, gap="large")
 
         with out_col:
