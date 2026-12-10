@@ -60,34 +60,42 @@ def load_zoho_env(env_path: Optional[Path] = None) -> Dict[str, str]:
 
 def parse_recipients(raw_text: str) -> Tuple[List[str], List[str]]:
     """
-    Parse comma, semicolon, or newline separated email addresses.
-    Deduplicates valid emails (case-insensitive, preserving order) and returns
-    (valid_emails, invalid_entries).
+    Parse unlimited recipients separated by commas, semicolons, newlines, or whitespace,
+    including 'Display Name <email@domain.com>' format.
+    Deduplicates valid emails case-insensitively while preserving order and returns
+    (valid_emails, invalid_tokens).
     """
     if not raw_text or not raw_text.strip():
         return [], []
 
-    tokens = re.split(r"[,;\r\n]+", raw_text)
+    # Normalize Display Name <email@domain.com> blocks across chunks before splitting whitespace
+    chunks = re.split(r"[,;\r\n]+", raw_text)
+    normalized_tokens: List[str] = []
+    for chunk in chunks:
+        cleaned_chunk = chunk.strip()
+        if not cleaned_chunk:
+            continue
+        if "<" in cleaned_chunk and ">" in cleaned_chunk:
+            cleaned_chunk = re.sub(r"[^<>]*?<([^<>]+)>", r" \1 ", cleaned_chunk)
+        for tok in re.split(r"\s+", cleaned_chunk.strip()):
+            if tok:
+                normalized_tokens.append(tok)
+
     valid: List[str] = []
     invalid: List[str] = []
     seen_lower = set()
 
-    for tok in tokens:
-        cleaned = tok.strip()
-        if not cleaned:
+    for tok in normalized_tokens:
+        candidate = tok.strip()
+        if not candidate:
             continue
-
-        # Support optional "Display Name <email@domain.com>" format
-        angle_match = re.search(r"<([^<>]+)>", cleaned)
-        candidate = angle_match.group(1).strip() if angle_match else cleaned
-
         if EMAIL_REGEX.match(candidate):
             low = candidate.lower()
             if low not in seen_lower:
                 seen_lower.add(low)
                 valid.append(candidate)
         else:
-            invalid.append(cleaned)
+            invalid.append(candidate)
 
     return valid, invalid
 
@@ -266,11 +274,38 @@ class ZohoMailClient:
             "attachmentName": att_data.get("attachmentName") or filename,
         }
 
+    def _post_message(
+        self,
+        url: str,
+        headers: Dict[str, str],
+        message_payload: Dict[str, Any],
+    ) -> Tuple[int, Dict[str, Any], Optional[str]]:
+        """Execute POST to Zoho Mail messages endpoint and return (status_code, json, error_text)."""
+        try:
+            resp = requests.post(url, headers=headers, json=message_payload, timeout=self.timeout)
+        except requests.RequestException as exc:
+            raise ZohoMailError(f"Network error sending Zoho Mail message: {exc}") from exc
+
+        try:
+            resp_json = resp.json()
+        except ValueError as exc:
+            raise ZohoMailError(
+                f"Unexpected non-JSON response from Zoho Send API ({resp.status_code}): {resp.text[:300]}"
+            ) from exc
+
+        status_block = resp_json.get("status") or {}
+        status_code = status_block.get("code", resp.status_code)
+        if resp.status_code >= 400 or (isinstance(status_code, int) and status_code >= 400):
+            more_info = (resp_json.get("data") or {}).get("moreInfo") or status_block.get("description") or resp_json
+            return int(status_code), resp_json, str(more_info)
+
+        return int(status_code), resp_json, None
+
     def send_mail(
         self,
-        to_recipients: List[str],
-        subject: str,
-        body_text: str,
+        to_recipients: Optional[List[str]] = None,
+        subject: str = "",
+        body_text: str = "",
         cc_recipients: Optional[List[str]] = None,
         bcc_recipients: Optional[List[str]] = None,
         attachment_bytes: Optional[bytes] = None,
@@ -279,9 +314,14 @@ class ZohoMailClient:
     ) -> Dict[str, Any]:
         """
         Authenticate via OAuth2, upload optional attachment, and send HTML email via Zoho Mail API.
+        Allows sending when at least one valid recipient exists in To, CC, or BCC.
         """
-        if not to_recipients:
-            raise ZohoMailError("At least one valid 'To' recipient is required.")
+        to_list = [e.strip() for e in (to_recipients or []) if e and e.strip()]
+        cc_list = [e.strip() for e in (cc_recipients or []) if e and e.strip()]
+        bcc_list = [e.strip() for e in (bcc_recipients or []) if e and e.strip()]
+
+        if not (to_list or cc_list or bcc_list):
+            raise ValueError("Enter at least one valid recipient in To, CC, or BCC.")
         if not subject or not subject.strip():
             raise ZohoMailError("Email subject cannot be empty.")
 
@@ -302,15 +342,16 @@ class ZohoMailClient:
 
         message_payload: Dict[str, Any] = {
             "fromAddress": self.from_email,
-            "toAddress": ", ".join(to_recipients),
             "subject": subject.strip(),
             "mailFormat": "html",
             "content": html_content,
         }
-        if cc_recipients:
-            message_payload["ccAddress"] = ", ".join(cc_recipients)
-        if bcc_recipients:
-            message_payload["bccAddress"] = ", ".join(bcc_recipients)
+        if to_list:
+            message_payload["toAddress"] = ", ".join(to_list)
+        if cc_list:
+            message_payload["ccAddress"] = ", ".join(cc_list)
+        if bcc_list:
+            message_payload["bccAddress"] = ", ".join(bcc_list)
         if attachments_payload:
             message_payload["attachments"] = attachments_payload
 
@@ -319,32 +360,28 @@ class ZohoMailClient:
             "Authorization": f"Zoho-oauthtoken {access_token}",
             "Content-Type": "application/json",
         }
-        try:
-            resp = requests.post(url, headers=headers, json=message_payload, timeout=self.timeout)
-        except requests.RequestException as exc:
-            raise ZohoMailError(f"Network error sending Zoho Mail message: {exc}") from exc
 
-        try:
-            resp_json = resp.json()
-        except ValueError as exc:
-            raise ZohoMailError(
-                f"Unexpected non-JSON response from Zoho Send API ({resp.status_code}): {resp.text[:300]}"
-            ) from exc
+        status_code, resp_json, err_text = self._post_message(url, headers, message_payload)
 
-        status_block = resp_json.get("status") or {}
-        status_code = status_block.get("code", resp.status_code)
-        if resp.status_code >= 400 or (isinstance(status_code, int) and status_code >= 400):
-            more_info = (resp_json.get("data") or {}).get("moreInfo") or status_block.get("description") or resp_json
-            raise ZohoMailError(f"Zoho Mail send failed ({status_code}): {more_info}")
+        # Safeguard for BCC-only / CC-only sends if Zoho API requires a toAddress field
+        if err_text is not None and not to_list:
+            err_lower = err_text.lower()
+            if any(k in err_lower for k in ("toaddress", "to address", "to_address", "recipient", "mandatory", "required")):
+                retry_payload = dict(message_payload)
+                retry_payload["toAddress"] = self.from_email
+                status_code, resp_json, err_text = self._post_message(url, headers, retry_payload)
+
+        if err_text is not None:
+            raise ZohoMailError(f"Zoho Mail send failed ({status_code}): {err_text}")
 
         data_block = resp_json.get("data") or {}
         return {
             "status_code": status_code,
             "message_id": data_block.get("messageId") or data_block.get("mailId") or "",
             "from": self.from_email,
-            "to": to_recipients,
-            "cc": cc_recipients or [],
-            "bcc": bcc_recipients or [],
+            "to": to_list,
+            "cc": cc_list,
+            "bcc": bcc_list,
             "subject": subject.strip(),
             "attachment": attachment_filename,
             "raw": resp_json,
