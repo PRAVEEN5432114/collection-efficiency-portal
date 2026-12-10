@@ -8,8 +8,10 @@ import base64
 import csv
 import datetime
 import html
+import importlib.util
 import io
 import json
+import os
 import re
 import shutil
 import sys
@@ -25,12 +27,38 @@ BASE_DIR = Path(__file__).resolve().parent
 if str(BASE_DIR) not in sys.path:
     sys.path.insert(0, str(BASE_DIR))
 
-from bucket_builder import (
-    BUCKETS,
-    compute_month_end_bucket_summary,
-    enhance_workbook_buckets,
-    extract_bucket_summary_from_ce_workbook,
-)
+try:
+    from bucket_builder import (
+        BUCKETS,
+        compute_month_end_bucket_summary,
+        enhance_workbook_buckets,
+        extract_bucket_summary_from_ce_workbook,
+    )
+    BUCKET_BUILDER_AVAILABLE = True
+except ImportError:
+    _bb_file = BASE_DIR / "bucket_builder.py"
+    if _bb_file.exists():
+        _bb_spec = importlib.util.spec_from_file_location("bucket_builder", _bb_file)
+        if _bb_spec and _bb_spec.loader:
+            _bb_mod = importlib.util.module_from_spec(_bb_spec)
+            sys.modules["bucket_builder"] = _bb_mod
+            _bb_spec.loader.exec_module(_bb_mod)
+            BUCKETS = _bb_mod.BUCKETS
+            compute_month_end_bucket_summary = _bb_mod.compute_month_end_bucket_summary
+            enhance_workbook_buckets = _bb_mod.enhance_workbook_buckets
+            extract_bucket_summary_from_ce_workbook = _bb_mod.extract_bucket_summary_from_ce_workbook
+            BUCKET_BUILDER_AVAILABLE = True
+        else:
+            BUCKET_BUILDER_AVAILABLE = False
+    else:
+        BUCKET_BUILDER_AVAILABLE = False
+
+if not BUCKET_BUILDER_AVAILABLE:
+    BUCKETS = ["0-30", "31-60", "61-90", "90+", "Total"]
+    compute_month_end_bucket_summary = None
+    enhance_workbook_buckets = None
+    extract_bucket_summary_from_ce_workbook = None
+
 from email_drafter import build_email_draft, format_inr
 from excel_writer import write_collection_workbook
 from loader import load_baseline_workbook, load_receipts
@@ -39,8 +67,12 @@ from zoho_mailer import ZohoMailClient, ZohoMailError, load_zoho_env, parse_reci
 
 CONFIG_PATH = BASE_DIR / "config.json"
 ASSETS_DIR = BASE_DIR / "assets"
-ARCHIVE_OUTPUTS_DIR = Path(r"D:\Collection_Efficiency_Data\02_Daily_Outputs")
-LOGS_DIR = Path(r"D:\Collection_Efficiency_Data\03_Logs")
+if os.name == "nt":
+    ARCHIVE_OUTPUTS_DIR = Path(r"D:\Collection_Efficiency_Data\02_Daily_Outputs")
+    LOGS_DIR = Path(r"D:\Collection_Efficiency_Data\03_Logs")
+else:
+    ARCHIVE_OUTPUTS_DIR = Path(tempfile.gettempdir()) / "collection_efficiency_outputs"
+    LOGS_DIR = Path(tempfile.gettempdir()) / "collection_efficiency_logs"
 
 
 # ---------------------------------------------------------------------------
@@ -337,13 +369,17 @@ def run_isolated_pipeline(
     output_filename = f"Collection_Efficiency_{run_date_str}.xlsx"
 
     # 1. Extract Previous Baseline Bucket summary & compute Month-End Snapshot summaries
-    previous_baseline_summary = extract_bucket_summary_from_ce_workbook(
-        baseline_bytes, fallback_date=baseline_date
-    )
-    month_end_summaries = [
-        compute_month_end_bucket_summary(f_bytes, f_name, snap_dt)
-        for (f_name, f_bytes, snap_dt) in (month_end_uploads or [])
-    ]
+    previous_baseline_summary = None
+    month_end_summaries: List[Dict[str, Any]] = []
+    if BUCKET_BUILDER_AVAILABLE and extract_bucket_summary_from_ce_workbook is not None:
+        previous_baseline_summary = extract_bucket_summary_from_ce_workbook(
+            baseline_bytes, fallback_date=baseline_date
+        )
+        if compute_month_end_bucket_summary is not None:
+            month_end_summaries = [
+                compute_month_end_bucket_summary(f_bytes, f_name, snap_dt)
+                for (f_name, f_bytes, snap_dt) in (month_end_uploads or [])
+            ]
 
     with tempfile.TemporaryDirectory(prefix="ce_pipeline_") as tmp_dir:
         tmp_path = Path(tmp_dir)
@@ -379,12 +415,19 @@ def run_isolated_pipeline(
 
         # Enhance Bucket Movement sheet with side-by-side Previous Baseline + Month-End blocks
         base_output_bytes = output_tmp.read_bytes()
-        enhanced_bytes = enhance_workbook_buckets(
-            xlsx_bytes=base_output_bytes,
-            previous_baseline_summary=previous_baseline_summary,
-            month_end_summaries=month_end_summaries or None,
-        )
-        output_tmp.write_bytes(enhanced_bytes)
+        if (
+            BUCKET_BUILDER_AVAILABLE
+            and enhance_workbook_buckets is not None
+            and previous_baseline_summary is not None
+        ):
+            enhanced_bytes = enhance_workbook_buckets(
+                xlsx_bytes=base_output_bytes,
+                previous_baseline_summary=previous_baseline_summary,
+                month_end_summaries=month_end_summaries or None,
+            )
+            output_tmp.write_bytes(enhanced_bytes)
+        else:
+            enhanced_bytes = base_output_bytes
 
         # Strict post-write verification directly from generated .xlsx
         verified_data = load_baseline_workbook(output_tmp)
@@ -408,9 +451,11 @@ def run_isolated_pipeline(
         }
 
         output_bytes = enhanced_bytes
-        current_target_summary = extract_bucket_summary_from_ce_workbook(
-            output_bytes, fallback_date=target_date
-        )
+        current_target_summary = None
+        if BUCKET_BUILDER_AVAILABLE and extract_bucket_summary_from_ce_workbook is not None:
+            current_target_summary = extract_bucket_summary_from_ce_workbook(
+                output_bytes, fallback_date=target_date
+            )
 
         archived_path: Optional[Path] = None
         if archive_copy:
@@ -790,67 +835,74 @@ def main() -> None:
     # -----------------------------------------------------------------------
     # SECTION 1B: HISTORICAL MONTH-END BUCKET SNAPSHOTS (DYNAMIC BUCKET BUILDER)
     # -----------------------------------------------------------------------
-    with st.container(border=True):
-        st.markdown(
-            '<div class="ce-card-heading">Historical Month-End Bucket Snapshots (Dynamic Bucket Builder)</div>',
-            unsafe_allow_html=True,
+    month_end_uploads: List[Tuple[str, bytes, datetime.date]] = []
+    month_end_errors = False
+
+    if not BUCKET_BUILDER_AVAILABLE:
+        st.info(
+            "Bucket comparison & Historical Month-End Snapshots are disabled because `bucket_builder.py` "
+            "is missing from this deployment. Upload `bucket_builder.py` alongside `app.py` to enable them."
         )
-        st.caption(
-            "Optional: Upload up to 4 Month-End portfolio dumps (.xlsx, .xls, or .csv) to dynamically "
-            "compute and replace the historical BucketWise blocks in the generated Excel workbook."
-        )
+    else:
+        with st.container(border=True):
+            st.markdown(
+                '<div class="ce-card-heading">Historical Month-End Bucket Snapshots (Dynamic Bucket Builder)</div>',
+                unsafe_allow_html=True,
+            )
+            st.caption(
+                "Optional: Upload up to 4 Month-End portfolio dumps (.xlsx, .xls, or .csv) to dynamically "
+                "compute and replace the historical BucketWise blocks in the generated Excel workbook."
+            )
 
-        me_cols = st.columns(4, gap="medium")
-        me_labels = [
-            "Month-End File 1",
-            "Month-End File 2",
-            "Month-End File 3",
-            "Month-End File 4 (Optional)",
-        ]
-        month_end_uploads: List[Tuple[str, bytes, datetime.date]] = []
-        month_end_errors = False
+            me_cols = st.columns(4, gap="medium")
+            me_labels = [
+                "Month-End File 1",
+                "Month-End File 2",
+                "Month-End File 3",
+                "Month-End File 4 (Optional)",
+            ]
 
-        for idx, (m_col, m_label) in enumerate(zip(me_cols, me_labels), start=1):
-            date_key = f"me_date_{idx}"
-            sig_key = f"_last_me_sig_{idx}"
-            if date_key not in st.session_state:
-                st.session_state[date_key] = _default_month_end_date(idx)
+            for idx, (m_col, m_label) in enumerate(zip(me_cols, me_labels), start=1):
+                date_key = f"me_date_{idx}"
+                sig_key = f"_last_me_sig_{idx}"
+                if date_key not in st.session_state:
+                    st.session_state[date_key] = _default_month_end_date(idx)
 
-            with m_col:
-                with st.container(border=True):
-                    st.markdown(f"**{m_label}**")
-                    me_file = st.file_uploader(
-                        "Upload Portfolio Dump",
-                        type=["xlsx", "xls", "csv"],
-                        key=f"me_uploader_{idx}",
-                        label_visibility="collapsed",
-                    )
-                    if me_file is not None:
-                        me_name = me_file.name
-                        me_bytes = me_file.getvalue()
-                        me_sig = f"{me_name}:{len(me_bytes)}"
-                        if st.session_state.get(sig_key) != me_sig:
-                            st.session_state[sig_key] = me_sig
-                            ext_me_dt = extract_date_from_filename(me_name)
-                            if ext_me_dt:
-                                st.session_state[date_key] = ext_me_dt
+                with m_col:
+                    with st.container(border=True):
+                        st.markdown(f"**{m_label}**")
+                        me_file = st.file_uploader(
+                            "Upload Portfolio Dump",
+                            type=["xlsx", "xls", "csv"],
+                            key=f"me_uploader_{idx}",
+                            label_visibility="collapsed",
+                        )
+                        if me_file is not None:
+                            me_name = me_file.name
+                            me_bytes = me_file.getvalue()
+                            me_sig = f"{me_name}:{len(me_bytes)}"
+                            if st.session_state.get(sig_key) != me_sig:
+                                st.session_state[sig_key] = me_sig
+                                ext_me_dt = extract_date_from_filename(me_name)
+                                if ext_me_dt:
+                                    st.session_state[date_key] = ext_me_dt
 
-                    snap_dt = st.date_input(
-                        "Snapshot Date",
-                        format="DD-MM-YYYY",
-                        key=date_key,
-                    )
+                        snap_dt = st.date_input(
+                            "Snapshot Date",
+                            format="DD-MM-YYYY",
+                            key=date_key,
+                        )
 
-                    if me_file is not None:
-                        me_name = me_file.name
-                        me_bytes = me_file.getvalue()
-                        ext = Path(me_name).suffix.lower()
-                        if ext == ".xls" and me_bytes[:8] == b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1":
-                            st.error("Legacy binary .xls unsupported; save as .xlsx or .csv.")
-                            month_end_errors = True
-                        else:
-                            month_end_uploads.append((me_name, me_bytes, snap_dt))
-                            st.success(f"Ready ({format_file_size(len(me_bytes))})")
+                        if me_file is not None:
+                            me_name = me_file.name
+                            me_bytes = me_file.getvalue()
+                            ext = Path(me_name).suffix.lower()
+                            if ext == ".xls" and me_bytes[:8] == b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1":
+                                st.error("Legacy binary .xls unsupported; save as .xlsx or .csv.")
+                                month_end_errors = True
+                            else:
+                                month_end_uploads.append((me_name, me_bytes, snap_dt))
+                                st.success(f"Ready ({format_file_size(len(me_bytes))})")
 
     # -----------------------------------------------------------------------
     # SECTION 2: REPORT GENERATION & TARGET DATE BAR
@@ -887,8 +939,8 @@ def main() -> None:
         with c_chk:
             archive_copy = st.checkbox(
                 "Archive copy to 02_Daily_Outputs",
-                value=True,
-                help=r"Saves a backup copy to D:\Collection_Efficiency_Data\02_Daily_Outputs",
+                value=(os.name == "nt"),
+                help=r"Saves a backup copy to D:\Collection_Efficiency_Data\02_Daily_Outputs (Windows local mode)",
                 key="archive_checkbox",
             )
         with c_btn:
