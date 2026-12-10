@@ -713,6 +713,7 @@ def main() -> None:
             )
 
         if run_clicked and baseline_bytes is not None and receipt_bytes is not None:
+            st.session_state.pop("last_mail_receipt", None)
             with st.spinner("Running reconciliation, live formulas & strict audit checks..."):
                 try:
                     result = run_isolated_pipeline(
@@ -732,7 +733,7 @@ def main() -> None:
                     raw_text = draft["text"]
                     body_start = raw_text.find("Dear Team,")
                     st.session_state["mail_body"] = raw_text[body_start:] if body_start != -1 else raw_text
-                    st.session_state.pop("last_mail_status", None)
+                    st.session_state.pop("last_mail_receipt", None)
 
                     if not result["audit"]["passed"]:
                         st.error(
@@ -864,17 +865,14 @@ def main() -> None:
                                 f"BCC={','.join(bcc_valid)} | Attachment={run_result['output_filename']} | "
                                 f"MessageID={send_res.get('message_id', '')}",
                             )
-                            rec_parts = []
-                            if to_valid:
-                                rec_parts.append(f"To ({len(to_valid)})")
-                            if cc_valid:
-                                rec_parts.append(f"CC ({len(cc_valid)})")
-                            if bcc_valid:
-                                rec_parts.append(f"BCC ({len(bcc_valid)})")
-                            st.session_state["last_mail_status"] = (
-                                f"Mail sent successfully from {send_res['from']} to "
-                                f"{', '.join(rec_parts)} with attachment {run_result['output_filename']}."
-                            )
+                            st.session_state["last_mail_receipt"] = {
+                                "timestamp": datetime.datetime.now().strftime("%d-%m-%Y %H:%M:%S"),
+                                "from_email": send_res["from"],
+                                "attachment": run_result["output_filename"],
+                                "to": list(to_valid),
+                                "cc": list(cc_valid),
+                                "bcc": list(bcc_valid),
+                            }
                         except (ZohoMailError, ValueError) as exc:
                             append_streamlit_log(
                                 run_result["run_date_str"],
@@ -888,8 +886,25 @@ def main() -> None:
                             )
                             st.error(f"Unexpected Mail Error: {exc}")
 
-                if st.session_state.get("last_mail_status"):
-                    st.success(st.session_state["last_mail_status"])
+                receipt = st.session_state.get("last_mail_receipt")
+                if receipt:
+                    receipt_lines = [
+                        f"Mail sent successfully from **{receipt['from_email']}** with attachment "
+                        f"**{receipt['attachment']}** ({receipt['timestamp']})"
+                    ]
+                    if receipt.get("to"):
+                        receipt_lines.append(
+                            f"**To ({len(receipt['to'])}):** {', '.join(receipt['to'])}"
+                        )
+                    if receipt.get("cc"):
+                        receipt_lines.append(
+                            f"**CC ({len(receipt['cc'])}):** {', '.join(receipt['cc'])}"
+                        )
+                    if receipt.get("bcc"):
+                        receipt_lines.append(
+                            f"**BCC ({len(receipt['bcc'])}):** {', '.join(receipt['bcc'])}"
+                        )
+                    st.success("  \n".join(receipt_lines))
 
 
 if __name__ == "__main__":
