@@ -797,6 +797,10 @@ def main() -> None:
         with mail_col:
             with st.container(border=True):
                 st.markdown('<div class="ce-card-heading">Send Mail &mdash; Zoho OAuth2</div>', unsafe_allow_html=True)
+                st.caption(
+                    "Enter 1 or more recipients in To, CC, or BCC (separate multiple emails with commas, "
+                    "semicolons, or new lines — supports 10–12+ recipients per field)."
+                )
                 att_size = format_file_size(len(run_result["output_bytes"]))
                 st.markdown(
                     f'<div class="ce-attachment-pill">'
@@ -806,29 +810,34 @@ def main() -> None:
                 )
 
                 to_raw = st.text_area(
-                    "To (Required — separate multiple emails with comma, semicolon, or newline)",
+                    "To",
                     key="mail_to",
-                    height=68,
+                    height=80,
                     placeholder="operations@ahamhfc.com, leadership@ahamhfc.com",
                 )
                 cc_col, bcc_col = st.columns(2, gap="small")
                 with cc_col:
-                    cc_raw = st.text_area("CC (Optional)", key="mail_cc", height=68)
+                    cc_raw = st.text_area("CC", key="mail_cc", height=80)
                 with bcc_col:
-                    bcc_raw = st.text_area("BCC (Optional)", key="mail_bcc", height=68)
+                    bcc_raw = st.text_area("BCC", key="mail_bcc", height=80)
 
                 to_valid, to_invalid = parse_recipients(to_raw)
                 cc_valid, cc_invalid = parse_recipients(cc_raw)
                 bcc_valid, bcc_invalid = parse_recipients(bcc_raw)
 
+                st.caption(
+                    f"Valid Recipients — To: {len(to_valid)} | CC: {len(cc_valid)} | BCC: {len(bcc_valid)}"
+                )
+
                 all_invalid = to_invalid + cc_invalid + bcc_invalid
                 if all_invalid:
-                    st.warning(f"Invalid email address(es): {', '.join(all_invalid)}")
+                    st.warning(f"Malformed email address(es): {', '.join(all_invalid)}")
 
                 subject_val = st.text_input("Subject", key="mail_subject")
                 body_val = st.text_area("Email Content", key="mail_body", height=235)
 
-                send_disabled = (len(to_valid) == 0) or (len(all_invalid) > 0) or (not subject_val.strip())
+                total_valid_recipients = len(to_valid) + len(cc_valid) + len(bcc_valid)
+                send_disabled = (total_valid_recipients < 1) or (len(all_invalid) > 0) or (not subject_val.strip())
                 if st.button(
                     "Send Mail with Attachment",
                     type="primary",
@@ -855,11 +864,18 @@ def main() -> None:
                                 f"BCC={','.join(bcc_valid)} | Attachment={run_result['output_filename']} | "
                                 f"MessageID={send_res.get('message_id', '')}",
                             )
+                            rec_parts = []
+                            if to_valid:
+                                rec_parts.append(f"To ({len(to_valid)})")
+                            if cc_valid:
+                                rec_parts.append(f"CC ({len(cc_valid)})")
+                            if bcc_valid:
+                                rec_parts.append(f"BCC ({len(bcc_valid)})")
                             st.session_state["last_mail_status"] = (
-                                f"Mail sent successfully from {send_res['from']} to {', '.join(to_valid)} "
-                                f"with attachment {run_result['output_filename']}."
+                                f"Mail sent successfully from {send_res['from']} to "
+                                f"{', '.join(rec_parts)} with attachment {run_result['output_filename']}."
                             )
-                        except ZohoMailError as exc:
+                        except (ZohoMailError, ValueError) as exc:
                             append_streamlit_log(
                                 run_result["run_date_str"],
                                 f"MAIL FAILED | Error={exc}",
