@@ -472,13 +472,8 @@ def write_collection_efficiency_sheet(ws, reconciliation_result: Dict[str, Any],
         total_cols=total_cols
     )
 
-    # Row 5: NPA Legend Box
-    ws.row_dimensions[5].height = 20
-    legend_cell = ws.cell(5, 1, "Non - Performing Asset")
-    legend_cell.font = Font(name="Calibri", size=9.5, bold=True, color="9C0006")
-    legend_cell.fill = FILL_NPA
-    legend_cell.alignment = Alignment(horizontal="center", vertical="center")
-    legend_cell.border = THIN_BORDER
+    # Row 5: Unstyled blank spacer row
+    ws.row_dimensions[5].height = 10
 
     # Row 6: Blank Spacer (height 10)
     ws.row_dimensions[6].height = 10
@@ -548,20 +543,12 @@ def write_collection_efficiency_sheet(ws, reconciliation_result: Dict[str, Any],
         r = tr["row"]
         ws.row_dimensions[r].height = 20
         lbl_cell = ws.cell(r, 1, tr["label"])
-        lbl_cell.font = Font(name="Calibri", size=10, bold=("highlight" in tr or tr.get("npa")), color="9C0006" if tr.get("npa") else "000000")
+        lbl_cell.font = Font(name="Calibri", size=10, bold=("highlight" in tr or tr.get("npa")), color="000000")
         lbl_cell.alignment = Alignment(horizontal="left", vertical="center", indent=1)
         lbl_cell.border = THIN_BORDER
 
-        # Row styling
-        fill_to_apply = FILL_WHITE
-        if tr.get("highlight") == "orange":
-            fill_to_apply = FILL_ORANGE
-        elif tr.get("highlight") == "header_blue":
-            fill_to_apply = FILL_HEADER
-        elif tr.get("highlight") == "soft_blue":
-            fill_to_apply = PatternFill(start_color="D9E1F2", end_color="D9E1F2", fill_type="solid")
-        elif tr.get("npa") or tr.get("type") == "npa_input":
-            fill_to_apply = FILL_NPA
+        # Row styling: orange ONLY on Rows 13, 14, 23, 24; plain white on all other rows
+        fill_to_apply = FILL_ORANGE if tr.get("highlight") == "orange" else FILL_WHITE
         lbl_cell.fill = fill_to_apply
 
         for idx, (d_str, _) in enumerate(date_cols, start=2):
