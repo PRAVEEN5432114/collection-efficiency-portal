@@ -968,6 +968,13 @@ def write_collection_workbook(
         ws_cleared = wb.create_sheet(title="Cleared Clients")
         write_cleared_clients_sheet(ws_cleared, cleared_clients, run_date, logo_path)
 
+    # Enforce white background fill on Row 18 (Total Collection Including Overdues (D))
+    # across Columns A through E (and all active date columns) after sheet creation
+    row18_white_fill = PatternFill(fill_type="solid", start_color="FFFFFF", end_color="FFFFFF")
+    max_ce_col = max(5, ws_ce.max_column)
+    for col_idx in range(1, max_ce_col + 1):
+        ws_ce.cell(18, col_idx).fill = row18_white_fill
+
     # Save workbook
     output_path.parent.mkdir(parents=True, exist_ok=True)
     wb.save(output_path)
