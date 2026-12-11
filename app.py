@@ -59,8 +59,10 @@ if not BUCKET_BUILDER_AVAILABLE:
     enhance_workbook_buckets = None
     extract_bucket_summary_from_ce_workbook = None
 
+import excel_writer
 from email_drafter import build_email_draft, format_inr
-from excel_writer import write_collection_workbook
+excel_writer = importlib.reload(excel_writer)
+write_collection_workbook = excel_writer.write_collection_workbook
 from loader import load_baseline_workbook, load_receipts
 from reconciler import reconcile_daily
 from zoho_mailer import ZohoMailClient, ZohoMailError, load_zoho_env, parse_recipients
@@ -411,7 +413,8 @@ def run_isolated_pipeline(
         cleared_today = len(reconciled["today_cleared"])
         output_active_mem = len(reconciled["active_customers"])
 
-        write_collection_workbook(output_tmp, reconciled, target_date, ASSETS_DIR)
+        importlib.reload(excel_writer)
+        excel_writer.write_collection_workbook(output_tmp, reconciled, target_date, ASSETS_DIR)
 
         # Enhance Bucket Movement sheet with side-by-side Previous Baseline + Month-End blocks
         base_output_bytes = output_tmp.read_bytes()
