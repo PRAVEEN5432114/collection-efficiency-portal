@@ -7,6 +7,7 @@ existing Collection Efficiency & NPA Reconciliation pipeline.
 import base64
 import csv
 import datetime
+import hmac
 import html
 import importlib.util
 import io
@@ -80,6 +81,17 @@ else:
 # ---------------------------------------------------------------------------
 # HELPERS: CONFIG, LOGO, LOGGING, FILENAME DATE PARSING & VALIDATION
 # ---------------------------------------------------------------------------
+
+def get_app_access_password() -> str:
+    """Read APP_ACCESS_PASSWORD safely from st.secrets or os.environ without hardcoding."""
+    try:
+        secret_val = st.secrets["APP_ACCESS_PASSWORD"]
+        if secret_val is not None:
+            return str(secret_val).strip()
+    except (FileNotFoundError, KeyError, Exception):
+        pass
+    return str(os.getenv("APP_ACCESS_PASSWORD", "")).strip()
+
 
 def load_app_config() -> Dict[str, Any]:
     if CONFIG_PATH.exists():
@@ -632,6 +644,40 @@ def apply_enterprise_css() -> None:
             font-weight: 600;
             margin-top: 4px;
         }
+        div[data-testid="stVerticalBlockBorderWrapper"]:has(.ce-login-marker) {
+            max-width: 440px;
+            margin: 2.5rem auto 0 auto;
+        }
+        .ce-login-header {
+            text-align: center;
+            margin-bottom: 14px;
+        }
+        .ce-login-logo {
+            height: 52px;
+            width: auto;
+            object-fit: contain;
+            background: #ffffff;
+            padding: 5px 10px;
+            border-radius: 6px;
+            margin-bottom: 10px;
+        }
+        .ce-login-title {
+            font-size: 1.22rem;
+            font-weight: 700;
+            line-height: 1.3;
+            color: var(--text-color);
+            margin: 0;
+        }
+        .ce-login-subtitle {
+            font-size: 0.85rem;
+            opacity: 0.8;
+            color: var(--text-color);
+            margin: 4px 0 0 0;
+        }
+        .ce-topbar-rule {
+            border-bottom: 1px solid rgba(128,128,128,0.25);
+            margin: 8px 0 18px 0;
+        }
         </style>
         """,
         unsafe_allow_html=True,
@@ -705,8 +751,46 @@ def main() -> None:
     )
     apply_enterprise_css()
 
-    config = load_app_config()
     zoho_env = load_zoho_env()
+    logo_uri = get_logo_data_uri(logo_path)
+
+    # -----------------------------------------------------------------------
+    # SHARED-PASSWORD ACCESS GATE
+    # -----------------------------------------------------------------------
+    if not st.session_state.get("portal_authenticated", False):
+        expected_pw = get_app_access_password()
+        _, login_col, _ = st.columns([1.2, 1.1, 1.2])
+        with login_col:
+            with st.container(border=True):
+                login_logo_html = (
+                    f'<img class="ce-login-logo" src="{logo_uri}" alt="AHAM Housing Finance Logo" />'
+                    if logo_uri
+                    else ""
+                )
+                st.markdown(
+                    f'<div class="ce-login-marker ce-login-header">'
+                    f'  {login_logo_html}'
+                    f'  <div class="ce-login-title">Daily Collection Efficiency &amp; NPA Reconciliation</div>'
+                    f'  <div class="ce-login-subtitle">Authorized Finance &amp; MIS Access Only</div>'
+                    f'</div>',
+                    unsafe_allow_html=True,
+                )
+                with st.form("portal_login_form", clear_on_submit=False):
+                    entered_pw = st.text_input("Enter Finance Access Password", type="password")
+                    unlock_clicked = st.form_submit_button(
+                        "Unlock Portal",
+                        type="primary",
+                        use_container_width=True,
+                    )
+                if unlock_clicked:
+                    if expected_pw and hmac.compare_digest(entered_pw.strip(), expected_pw.strip()):
+                        st.session_state["portal_authenticated"] = True
+                        st.rerun()
+                    else:
+                        st.error("Invalid access password.")
+        st.stop()
+
+    config = load_app_config()
     active_sender = zoho_env.get("from_email") or "Not Configured (.env)"
 
     # Initialize persistent session state defaults
@@ -726,25 +810,35 @@ def main() -> None:
     # -----------------------------------------------------------------------
     # TOP HEADER BAR
     # -----------------------------------------------------------------------
-    logo_uri = get_logo_data_uri(logo_path)
     logo_html = (
         f'<img class="ce-topbar-logo" src="{logo_uri}" alt="Company Logo" />'
         if logo_uri
         else ""
     )
-    st.markdown(
-        f'<div class="ce-topbar">'
-        f'  <div class="ce-topbar-left">'
-        f'    {logo_html}'
-        f'    <div>'
-        f'      <div class="ce-header-title">Daily Collection Efficiency &amp; NPA Reconciliation</div>'
-        f'      <div class="ce-header-subtitle">MIS &amp; Portfolio Analytics</div>'
-        f'    </div>'
-        f'  </div>'
-        f'  <div class="ce-session-badge">&#9679; Active Session: {html.escape(active_sender)}</div>'
-        f'</div>',
-        unsafe_allow_html=True,
-    )
+    hdr_left, hdr_badge, hdr_lock = st.columns([5.6, 2.5, 1.1], vertical_alignment="center", gap="small")
+    with hdr_left:
+        st.markdown(
+            f'<div class="ce-topbar-left">'
+            f'  {logo_html}'
+            f'  <div>'
+            f'    <div class="ce-header-title">Daily Collection Efficiency &amp; NPA Reconciliation</div>'
+            f'    <div class="ce-header-subtitle">MIS &amp; Portfolio Analytics</div>'
+            f'  </div>'
+            f'</div>',
+            unsafe_allow_html=True,
+        )
+    with hdr_badge:
+        st.markdown(
+            f'<div style="text-align:right;">'
+            f'  <span class="ce-session-badge">&#9679; Active Session: {html.escape(active_sender)}</span>'
+            f'</div>',
+            unsafe_allow_html=True,
+        )
+    with hdr_lock:
+        if st.button("Lock Portal", key="lock_portal_btn", use_container_width=True):
+            st.session_state["portal_authenticated"] = False
+            st.rerun()
+    st.markdown('<div class="ce-topbar-rule"></div>', unsafe_allow_html=True)
 
     # -----------------------------------------------------------------------
     # SECTION 1: SIDE-BY-SIDE UPLOAD CARDS
