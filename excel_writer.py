@@ -64,10 +64,10 @@ TOTAL_BORDER = Border(
     bottom=Side(border_style="double", color="000000")
 )
 
-FORMAT_CURRENCY = "#,##,##0"
-FORMAT_CURRENCY_2DEC = '#,##,##0.00'
-FORMAT_INTEGER = "#,##0"
-FORMAT_PERCENT = "0.00%"
+FORMAT_CURRENCY = '#,##,##0;(#,##,##0);"-"'
+FORMAT_CURRENCY_2DEC = '#,##,##0.00;(#,##,##0.00);"-"'
+FORMAT_INTEGER = '#,##0;(#,##0);"-"'
+FORMAT_PERCENT = '0.00%;-0.00%;"-"'
 FORMAT_DATE = "DD-MM-YYYY"
 
 
