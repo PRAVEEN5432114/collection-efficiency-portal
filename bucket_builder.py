@@ -52,9 +52,9 @@ FILL_HEADER = PatternFill(start_color=COLOR_HEADER_BLUE, end_color=COLOR_HEADER_
 THIN_SIDE = Side(border_style="thin", color=COLOR_GRAY_BORDER)
 THIN_BORDER = Border(left=THIN_SIDE, right=THIN_SIDE, top=THIN_SIDE, bottom=THIN_SIDE)
 
-FORMAT_INTEGER = "#,##0"
-FORMAT_DECIMAL_2 = "#,##,##0.00"
-FORMAT_PERCENT = "0.00%"
+FORMAT_INTEGER = '#,##0;(#,##0);"-"'
+FORMAT_DECIMAL_2 = '#,##,##0.00;(#,##,##0.00);"-"'
+FORMAT_PERCENT = '0.00%;-0.00%;"-"'
 
 
 def _empty_bucket_metrics(total_aum_cr: float = 0.0, cust_count: int = 0) -> Dict[str, Dict[str, float]]:
